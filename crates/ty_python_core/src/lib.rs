@@ -291,6 +291,15 @@ pub struct SemanticIndex<'db> {
     /// Map expressions to their corresponding scope.
     scopes_by_expression: ExpressionsScopeMap,
 
+    /// Place loads that use all bindings reachable in their scope.
+    deferred_place_loads: FrozenSet<ExpressionNodeKey>,
+
+    /// Non-deferred place loads whose classification differs from the file's default.
+    non_default_place_loads: FrozenSet<ExpressionNodeKey>,
+
+    /// Whether place loads are unclassified rather than eager by default.
+    place_loads_are_unclassified_by_default: bool,
+
     /// Map from a node creating a definition to its definition.
     definitions_by_node: DefinitionsByNode<'db>,
 
@@ -414,6 +423,25 @@ impl<'db> SemanticIndex<'db> {
         E: HasTrackedScope,
     {
         self.scopes_by_expression.try_get(expression)
+    }
+
+    /// Returns whether a place load uses all bindings reachable in its scope.
+    ///
+    /// Returns `None` when choosing one binding state would lose necessary
+    /// context. Callers should treat the load as unsupported.
+    pub fn place_load_is_deferred(&self, expression: ast::ExprRef<'_>) -> Option<bool> {
+        let expression = ExpressionNodeKey::from(expression);
+        if self.deferred_place_loads.contains(&expression) {
+            Some(true)
+        } else if self.place_loads_are_unclassified_by_default {
+            self.non_default_place_loads
+                .contains(&expression)
+                .then_some(false)
+        } else if self.non_default_place_loads.contains(&expression) {
+            None
+        } else {
+            Some(false)
+        }
     }
 
     /// Returns the [`Scope`] of the `expression`'s enclosing scope.
@@ -1073,7 +1101,10 @@ mod tests {
         files::{File, system_path_to_file},
         parsed::ParsedModuleRef,
     };
-    use ruff_python_ast as ast;
+    use ruff_python_ast::{
+        self as ast, PythonVersion,
+        visitor::{Visitor, walk_expr},
+    };
     use ruff_text_size::{Ranged, TextRange};
 
     use super::*;
@@ -1169,6 +1200,127 @@ mod tests {
             declaration.kind(&db),
             DefinitionKind::AnnotatedAssignment(_)
         ));
+    }
+
+    #[test]
+    fn place_load_deferredness() {
+        // A misplaced future import still defers annotations throughout the module.
+        assert_place_load_deferredness(
+            "test.py",
+            PythonVersion::PY313,
+            r#"
+model = load_model()
+handler: Handler
+metadata: Annotated[str, (lambda value=load_metadata(): value)]
+callback: Annotated[str, (lambda: load_from_lambda_body)()]
+member: package.Member
+element: items[key]
+fallback = load_fallback()
+
+from __future__ import annotations
+"#,
+            &[
+                ("load_model", false),
+                ("Handler", true),
+                ("load_metadata", true),
+                ("load_from_lambda_body", false),
+                ("package.Member", true),
+                ("items[key]", true),
+                ("load_fallback", false),
+            ],
+        );
+
+        // Stub annotations are deferred; other expressions require type inference to determine
+        // whether they are part of a type declaration.
+        assert_place_load_classifications(
+            "test.pyi",
+            PythonVersion::PY313,
+            r#"
+@(lambda decorated, marker=package.decorator_arg: decorated)
+def decorated(): ...
+callback = lambda: load_from_lambda_body
+default_handler = DEFAULT_HANDLER
+handler: Handler
+fallback_handler = FALLBACK_HANDLER
+"#,
+            &[
+                ("package.decorator_arg", false),
+                ("load_from_lambda_body", false),
+                ("Handler", true),
+            ],
+            &["DEFAULT_HANDLER", "FALLBACK_HANDLER"],
+        );
+
+        // Annotations are deferred by default on Python 3.14.
+        assert_place_load_deferredness(
+            "test.py",
+            PythonVersion::PY314,
+            "before = load_before()\nannotation: Annotation\nafter = load_after()",
+            &[
+                ("load_before", false),
+                ("Annotation", true),
+                ("load_after", false),
+            ],
+        );
+    }
+
+    #[test]
+    fn place_load_deferredness_in_declaration_expressions() {
+        assert_place_load_deferredness(
+            "test.py",
+            PythonVersion::PY313,
+            r#"
+def function[T: TypeBound = TypeDefault](argument=FUNCTION_DEFAULT): ...
+class Generic[T](Base, metaclass=METACLASS): ...
+type Alias = ALIAS_VALUE
+"#,
+            &[
+                ("TypeBound", true),
+                ("TypeDefault", true),
+                ("FUNCTION_DEFAULT", false),
+                ("Base", false),
+                ("METACLASS", false),
+                ("ALIAS_VALUE", false),
+            ],
+        );
+
+        assert_place_load_deferredness(
+            "test.pyi",
+            PythonVersion::PY313,
+            r#"
+def function(argument=FUNCTION_DEFAULT): ...
+class Class(Base, metaclass=METACLASS): ...
+type Alias = ALIAS_VALUE
+"#,
+            &[
+                ("FUNCTION_DEFAULT", true),
+                ("Base", true),
+                ("METACLASS", true),
+                ("ALIAS_VALUE", true),
+            ],
+        );
+    }
+
+    #[test]
+    fn place_load_deferredness_in_comprehensions() {
+        assert_place_load_classifications(
+            "test.py",
+            PythonVersion::PY313,
+            r#"
+from __future__ import annotations
+
+eager = [EAGER_ELEMENT for item in EAGER_ITERABLE]
+deferred: Annotated[int, [DEFERRED_ELEMENT for item in DEFERRED_ITERABLE]]
+generator = (GENERATOR_ELEMENT for item in GENERATOR_ITERABLE)
+"#,
+            &[
+                ("EAGER_ELEMENT", false),
+                ("EAGER_ITERABLE", false),
+                ("DEFERRED_ITERABLE", true),
+                ("GENERATOR_ITERABLE", false),
+            ],
+            &["DEFERRED_ELEMENT", "GENERATOR_ELEMENT"],
+        );
     }
 
     #[test]
@@ -2032,5 +2184,69 @@ match 1:
             .unwrap();
 
         assert!(matches!(binding.kind(&db), DefinitionKind::For(_)));
+    }
+
+    fn assert_place_load_deferredness(
+        path: &str,
+        python_version: PythonVersion,
+        python_source: &str,
+        expected: &[(&str, bool)],
+    ) {
+        assert_place_load_classifications(path, python_version, python_source, expected, &[]);
+    }
+
+    fn assert_place_load_classifications(
+        path: &str,
+        python_version: PythonVersion,
+        python_source: &str,
+        expected: &[(&str, bool)],
+        unclassified: &[&str],
+    ) {
+        let db = TestDbBuilder::new()
+            .with_python_version(python_version)
+            .with_file(path, python_source)
+            .build()
+            .unwrap();
+        let file = system_path_to_file(&db, path).unwrap();
+        let file = program_file(&db, file);
+        let module = parsed_module(&db, file.python_file(&db)).load(&db);
+        let index = semantic_index(&db, file);
+        let mut finder = PlaceLoadFinder::default();
+        finder.visit_body(module.suite());
+
+        let actual = |text: &str| {
+            let expression = finder
+                .expressions
+                .iter()
+                .find(|expression| &python_source[expression.range()] == text)
+                .expect("expected place load in test source");
+            index.place_load_is_deferred(*expression)
+        };
+
+        for &(name, expected) in expected {
+            assert_eq!(actual(name), Some(expected), "{path}: {name}");
+        }
+
+        for &name in unclassified {
+            assert_eq!(actual(name), None, "{path}: {name}");
+        }
+    }
+
+    #[derive(Default)]
+    struct PlaceLoadFinder<'a> {
+        expressions: Vec<ast::ExprRef<'a>>,
+    }
+
+    impl<'a> Visitor<'a> for PlaceLoadFinder<'a> {
+        fn visit_expr(&mut self, expression: &'a ast::Expr) {
+            if let ast::Expr::Name(ast::ExprName { ctx, .. })
+            | ast::Expr::Attribute(ast::ExprAttribute { ctx, .. })
+            | ast::Expr::Subscript(ast::ExprSubscript { ctx, .. }) = expression
+                && ctx.is_load()
+            {
+                self.expressions.push(expression.into());
+            }
+            walk_expr(self, expression);
+        }
     }
 }
