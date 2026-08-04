@@ -1,0 +1,1170 @@
+//! Models the semantic relationships that pytest creates between fixtures and parameters.
+//!
+//! Pytest injects fixture values by matching parameter names to fixture providers. Ordinary Python
+//! name resolution does not represent that relationship: the parameter is a local definition, and
+//! the fixture function may be defined in another provider scope. This module therefore overlays
+//! the pytest relationship on top of the parameter's normal Python definition (which is preserved).
+//!
+//! The model distinguishes four concepts:
+//!
+//! - A [`FixtureDeclaration`] is a function decorated with pytest's canonical `fixture` or
+//!   `yield_fixture` decorator.
+//! - A [`FixtureExposure`] is the name under which a provider makes that declaration available. The
+//!   decorator's `name` argument can make this differ from the Python binding name.
+//! - A [`FixtureRequest`] is an eligible parameter in a collected test or another fixture function.
+//! - A [`FixtureBinding`] links a request to the declaration selected by pytest's fixture provider lookup.
+//!
+//! For example:
+//!
+//! ```py
+//! import pytest
+//!
+//! @pytest.fixture(name="database")  # Exposure: the public fixture name is `database`.
+//! def make_database():              # Declaration: this decorated function is the fixture identity.
+//!     return object()
+//!
+//! # Request: the parameter asks for the fixture exposed as `database`.
+//! # Binding: provider lookup connects the request to the `make_database` declaration.
+//! def test_query(database):
+//!     assert database is not None
+//! ```
+//!
+//! [`fixture_bindings_for_parameter`] provides the public interface to the model. Given a parameter
+//! definition, it classifies the parameter as a possible request, searches providers in pytest
+//! precedence order, and returns every equally viable declaration in the first matching provider
+//! layer. Language server and type-inference features can consume this data without changing
+//! general definition, reference or rename behavior for the parameter.
+
+use ruff_db::parsed::{ParsedModuleRef, parsed_module};
+use ruff_python_ast::{self as ast, name::Name};
+use ruff_text_size::Ranged;
+use rustc_hash::FxHashSet;
+use ty_module_resolver::{ImportingFile, KnownModule, file_to_module, resolve_module};
+use ty_python_core::definition::{Definition, DefinitionKind, ParameterDefinitionNodeKind};
+use ty_python_core::scope::{FileScopeId, ScopeId, ScopeKind};
+use ty_python_core::{ProgramFile, global_scope, place_table, semantic_index, use_def_map};
+
+use crate::Db;
+use crate::types::function::FunctionDecorators;
+use crate::types::infer::{
+    function_known_decorator_flags, function_known_decorators, original_class_type,
+};
+use crate::types::{ClassBase, ProgramEnvironment, Type};
+
+/// Resolves pytest fixtures requested by `parameter`.
+#[salsa::tracked(returns(ref), heap_size=ruff_memory_usage::heap_size)]
+pub fn fixture_bindings_for_parameter<'db>(
+    db: &'db dyn Db,
+    parameter: Definition<'db>,
+) -> Box<[FixtureBinding<'db>]> {
+    let Some(request) = FixtureRequest::from_parameter(db, parameter) else {
+        return Box::default();
+    };
+
+    for class_scope in class_provider_scopes(db, &request) {
+        let bindings = bindings_in_provider(db, &request, class_scope);
+        if !bindings.is_empty() {
+            return bindings;
+        }
+    }
+
+    let module_scope = global_scope(db, parameter.program_file(db));
+    bindings_in_provider(db, &request, module_scope)
+}
+
+/// A pytest fixture request and the fixture declaration that satisfies it.
+#[derive(Debug, Clone, Copy, Eq, PartialEq, get_size2::GetSize, salsa::SalsaValue)]
+pub struct FixtureBinding<'db> {
+    request: Definition<'db>,
+    fixture: Definition<'db>,
+}
+
+impl<'db> FixtureBinding<'db> {
+    /// Returns the parameter definition that requests the fixture.
+    pub fn request(self) -> Definition<'db> {
+        self.request
+    }
+
+    /// Returns the decorated function that declares the fixture.
+    pub fn fixture(self) -> Definition<'db> {
+        self.fixture
+    }
+}
+
+/// An eligible fixture parameter and the context needed to resolve its request.
+#[derive(Debug)]
+struct FixtureRequest<'db> {
+    definition: Definition<'db>,
+    function_definition: Definition<'db>,
+    name: Name,
+    class_scope: Option<FileScopeId>,
+}
+
+impl<'db> FixtureRequest<'db> {
+    fn from_parameter(db: &'db dyn Db, definition: Definition<'db>) -> Option<Self> {
+        let DefinitionKind::Parameter(ParameterDefinitionNodeKind::Parameter(parameter)) =
+            definition.kind(db)
+        else {
+            return None;
+        };
+
+        let file = definition.program_file(db);
+        let module = parsed_module(db, file.python_file(db)).load(db);
+        let parameter = parameter.node(&module);
+        let index = semantic_index(db, file);
+        let function_scope = definition.scope(db).file_scope_id(db);
+        let function_ref = index.scope(function_scope).node().as_function()?;
+        let function = function_ref.node(&module);
+        let function_definition = index.expect_single_definition(function_ref);
+
+        // Match pytest's logic for only injecting fixtures for required
+        // parameters and by keyword:
+        // https://docs.pytest.org/en/9.0.x/how-to/fixtures.html#requesting-fixtures
+        // https://github.com/pytest-dev/pytest/blob/9.0.1/src/_pytest/compat.py#L145-L153
+        if parameter.default.is_some() || is_positional_only_parameter(function, parameter) {
+            return None;
+        }
+
+        let parent_scope = non_type_parameter_parent(index, function_scope)?;
+        let parent_kind = index.scope(parent_scope).kind();
+        if !matches!(parent_kind, ScopeKind::Module | ScopeKind::Class) {
+            return None;
+        }
+
+        let class_scope = (parent_kind == ScopeKind::Class).then_some(parent_scope);
+        if let Some(class_scope) = class_scope {
+            let class_parent = non_type_parameter_parent(index, class_scope)?;
+            if index.scope(class_parent).kind() != ScopeKind::Module {
+                return None;
+            }
+
+            if is_method_receiver(db, function_definition, function, parameter) {
+                return None;
+            }
+        }
+
+        // Check whether the fixture request itself appears in a fixture declaration e.g.
+        //
+        // ```py
+        // @pytest.fixture
+        // def database(): ...
+        //
+        // @pytest.fixture
+        // def service(database): ...  # `database` is a fixture request.
+        // ```
+        let is_fixture = fixture_declaration(db, function_definition).is_some();
+        if !is_fixture && !is_collected_test(db, file, function, class_scope, &module) {
+            return None;
+        }
+
+        let name = parameter.name().id.clone();
+        if directly_parametrized(db, function_definition, function, name.as_str()) {
+            return None;
+        }
+
+        Some(Self {
+            definition,
+            function_definition,
+            name,
+            class_scope,
+        })
+    }
+}
+
+/// Returns whether `parameter` is positional-only in `function`.
+fn is_positional_only_parameter(
+    function: &ast::StmtFunctionDef,
+    parameter: &ast::ParameterWithDefault,
+) -> bool {
+    function
+        .parameters
+        .posonlyargs
+        .iter()
+        .any(|candidate| candidate.range() == parameter.range())
+}
+
+/// Returns whether `parameter` is the implicit receiver of a method.
+fn is_method_receiver<'db>(
+    db: &'db dyn Db,
+    function_definition: Definition<'db>,
+    function: &ast::StmtFunctionDef,
+    parameter: &ast::ParameterWithDefault,
+) -> bool {
+    function
+        .parameters
+        .posonlyargs
+        .first()
+        .or_else(|| function.parameters.args.first())
+        .is_some_and(|first| first.range() == parameter.range())
+        && !function_known_decorator_flags(db, function_definition)
+            .contains(FunctionDecorators::STATICMETHOD)
+}
+
+/// A decorated fixture function.
+#[derive(Debug, Clone)]
+struct FixtureDeclaration<'db> {
+    // The definition for the fixture function.
+    definition: Definition<'db>,
+    // The way in which the fixture exposes a name.
+    name: FixtureName,
+}
+
+/// A fixture declaration made available under a name in a provider scope.
+#[derive(Debug, Clone)]
+struct FixtureExposure<'db> {
+    name: Name,
+    declaration: FixtureDeclaration<'db>,
+}
+
+/// How a fixture decorator determines the fixture's public name.
+#[derive(Debug, Clone)]
+enum FixtureName {
+    /// Uses the Python binding name at the exposure site.
+    Default,
+    /// Uses a statically known explicit name.
+    Explicit(Name),
+    /// Uses a dynamically computed name (we do not support this type of fixture).
+    Dynamic,
+}
+
+/// Resolves a request against the fixture exposures in one provider scope.
+fn bindings_in_provider<'db>(
+    db: &'db dyn Db,
+    request: &FixtureRequest<'db>,
+    provider: ScopeId<'db>,
+) -> Box<[FixtureBinding<'db>]> {
+    let table = place_table(db, provider);
+    let use_def = use_def_map(db, provider);
+    let mut bindings = Vec::new();
+
+    for (symbol_id, definitions) in use_def.all_end_of_scope_symbol_bindings() {
+        let symbol_name = table.symbol(symbol_id).name();
+        for definition in definitions.filter_map(|binding| binding.binding.definition()) {
+            let Some(declaration) = fixture_declaration(db, definition) else {
+                continue;
+            };
+            let Some(exposure) = fixture_exposure(symbol_name, declaration) else {
+                continue;
+            };
+
+            // Request must match public name of the fixture
+            if request.name != exposure.name
+                // A fixture definition cannot fulfill a request for itself
+                || request.function_definition == exposure.declaration.definition
+            {
+                continue;
+            }
+
+            bindings.push(FixtureBinding {
+                request: request.definition,
+                fixture: definition,
+            });
+        }
+    }
+
+    bindings.into_boxed_slice()
+}
+
+/// Returns the requesting class and its bases in method-resolution order.
+fn class_provider_scopes<'db>(db: &'db dyn Db, request: &FixtureRequest<'db>) -> Vec<ScopeId<'db>> {
+    let Some(class_scope) = request.class_scope else {
+        return Vec::new();
+    };
+    let request_file = request.definition.program_file(db);
+    let requesting_class_scope = class_scope.to_scope_id(db, request_file);
+    let index = semantic_index(db, request_file);
+    let class_ref = index.scope(class_scope).node().expect_class();
+    let class_definition = index.expect_single_definition(class_ref);
+    let Some(class) = original_class_type(db, class_definition) else {
+        return vec![requesting_class_scope];
+    };
+
+    let mut scopes = vec![requesting_class_scope];
+    let mut seen: FxHashSet<_> = scopes.iter().copied().collect();
+    for ancestor in class.iter_mro(db).skip(1) {
+        let ClassBase::Class(ancestor) = ancestor else {
+            continue;
+        };
+        let Some((ancestor, _)) = ancestor.static_class_literal(db) else {
+            continue;
+        };
+        let ancestor_scope = ancestor.body_scope(db);
+        if seen.insert(ancestor_scope) {
+            scopes.push(ancestor_scope);
+        }
+    }
+
+    scopes
+}
+
+/// Exposes a declaration under its explicit fixture name or local Python binding name.
+fn fixture_exposure<'db>(
+    symbol_name: &Name,
+    declaration: FixtureDeclaration<'db>,
+) -> Option<FixtureExposure<'db>> {
+    let name = match &declaration.name {
+        FixtureName::Default => symbol_name.clone(),
+        FixtureName::Explicit(name) => name.clone(),
+        FixtureName::Dynamic => return None,
+    };
+    Some(FixtureExposure { name, declaration })
+}
+
+/// Returns a fixture declaration for a function with a canonical pytest fixture decorator.
+fn fixture_declaration<'db>(
+    db: &'db dyn Db,
+    definition: Definition<'db>,
+) -> Option<FixtureDeclaration<'db>> {
+    let DefinitionKind::Function(function_ref) = definition.kind(db) else {
+        return None;
+    };
+    let module = parsed_module(db, definition.python_file(db)).load(db);
+    let function = function_ref.node(&module);
+    let inference = function_known_decorators(db, definition);
+
+    for decorator in &function.decorator_list {
+        let (callee, name) = match &decorator.expression {
+            ast::Expr::Call(call) => (
+                call.func.as_ref(),
+                fixture_name_from_arguments(&call.arguments),
+            ),
+            expression => (expression, FixtureName::Default),
+        };
+
+        let Some(Type::FunctionLiteral(decorator_function)) = inference.expression_type(callee)
+        else {
+            continue;
+        };
+
+        let is_fixture_decorator =
+            file_to_module(db, decorator_function.program_file(db).resolver_file(db))
+                .is_some_and(|module| module.known(db) == Some(KnownModule::PytestFixtures))
+                && matches!(
+                    decorator_function.name(db).as_str(),
+                    "fixture" | "yield_fixture"
+                );
+        if is_fixture_decorator {
+            return Some(FixtureDeclaration { definition, name });
+        }
+    }
+
+    None
+}
+
+/// Classifies the `name` argument to a fixture decorator.
+fn fixture_name_from_arguments(arguments: &ast::Arguments) -> FixtureName {
+    let Some(name_keyword_value) = arguments
+        .keywords
+        .iter()
+        .find(|keyword| keyword.arg.as_ref().is_some_and(|arg| arg == "name"))
+        .map(|keyword| &keyword.value)
+    else {
+        return FixtureName::Default;
+    };
+
+    if name_keyword_value.is_none_literal_expr() {
+        FixtureName::Default
+    } else if let Some(string) = name_keyword_value.as_string_literal_expr() {
+        let name_keyword_value = string.value.to_str();
+        if name_keyword_value.is_empty() {
+            FixtureName::Default
+        } else {
+            FixtureName::Explicit(Name::new(name_keyword_value))
+        }
+    } else {
+        FixtureName::Dynamic
+    }
+}
+
+/// Returns a scope's lexical parent, skipping an intervening type-parameter scope.
+fn non_type_parameter_parent(
+    index: &ty_python_core::SemanticIndex<'_>,
+    scope: FileScopeId,
+) -> Option<FileScopeId> {
+    let parent = index.parent_scope_id(scope)?;
+    if index.scope(parent).kind() == ScopeKind::TypeParams {
+        index.parent_scope_id(parent)
+    } else {
+        Some(parent)
+    }
+}
+
+/// Returns whether a function matches pytest's default naming conventions for
+/// [test discovery](https://docs.pytest.org/en/9.0.x/explanation/goodpractices.html#test-discovery).
+fn is_collected_test(
+    db: &dyn Db,
+    file: ProgramFile<'_>,
+    function: &ast::StmtFunctionDef,
+    class_scope: Option<FileScopeId>,
+    module: &ParsedModuleRef,
+) -> bool {
+    let Some(file_name) = file
+        .file(db)
+        .path(db)
+        .as_system_path()
+        .and_then(|path| path.file_name())
+    else {
+        return false;
+    };
+
+    let Some(stem) = file_name.strip_suffix(".py") else {
+        return false;
+    };
+
+    if !(stem.starts_with("test_") || stem.ends_with("_test"))
+        || !function.name.as_str().starts_with("test")
+    {
+        return false;
+    }
+
+    class_scope.is_none_or(|class_scope| {
+        semantic_index(db, file)
+            .scope(class_scope)
+            .node()
+            .as_class()
+            .is_some_and(|class_ref| class_ref.node(module).name.as_str().starts_with("Test"))
+    })
+}
+
+/// Returns whether canonical `pytest.mark.parametrize` supplies this parameter directly.
+fn directly_parametrized(
+    db: &dyn Db,
+    function_definition: Definition<'_>,
+    function: &ast::StmtFunctionDef,
+    parameter_name: &str,
+) -> bool {
+    let inference = function_known_decorators(db, function_definition);
+
+    function.decorator_list.iter().any(|decorator| {
+        let Some(call) = decorator.expression.as_call_expr() else {
+            return false;
+        };
+        let Some(mark) = call
+            .func
+            .as_attribute_expr()
+            .filter(|attribute| attribute.attr.as_str() == "parametrize")
+            .map(|attribute| attribute.value.as_ref())
+        else {
+            return false;
+        };
+        let Some(mark_type) = inference.expression_type(mark) else {
+            return false;
+        };
+        if !is_pytest_mark_generator(db, function_definition, mark_type) {
+            return false;
+        }
+
+        parametrized_names(&call.arguments).is_some_and(|names| names.contains(&parameter_name))
+            && is_indirect(&call.arguments, parameter_name) == Some(false)
+    })
+}
+
+/// Returns whether a type is pytest's canonical `MarkGenerator` instance.
+fn is_pytest_mark_generator(
+    db: &dyn Db,
+    function_definition: Definition<'_>,
+    ty: Type<'_>,
+) -> bool {
+    let Some(instance) = ty.as_nominal_instance() else {
+        return false;
+    };
+    let environment = ProgramEnvironment::from_file(function_definition.program_file(db));
+    if instance.class_name(db, &environment) != "MarkGenerator" {
+        return false;
+    }
+    let Some(module_name) = instance.class_module_name(db, &environment) else {
+        return false;
+    };
+    let importing_file =
+        ImportingFile::ResolverFile(function_definition.program_file(db).resolver_file(db));
+    resolve_module(db, importing_file, module_name)
+        .and_then(|module| module.known(db))
+        .is_some_and(|module| {
+            matches!(
+                module,
+                KnownModule::Pytest | KnownModule::PytestMarkStructures
+            )
+        })
+}
+
+/// Returns the statically known parameter names passed to `pytest.mark.parametrize`.
+fn parametrized_names(arguments: &ast::Arguments) -> Option<Vec<&str>> {
+    let expression = arguments.args.first().or_else(|| {
+        arguments
+            .keywords
+            .iter()
+            .find(|keyword| keyword.arg.as_ref().is_some_and(|arg| arg == "argnames"))
+            .map(|keyword| &keyword.value)
+    })?;
+    static_string_list(expression)
+}
+
+/// Returns whether `parameter_name` is statically configured for indirect parametrization.
+fn is_indirect(arguments: &ast::Arguments, parameter_name: &str) -> Option<bool> {
+    let Some(expression) = arguments
+        .keywords
+        .iter()
+        .find(|keyword| keyword.arg.as_ref().is_some_and(|arg| arg == "indirect"))
+        .map(|keyword| &keyword.value)
+    else {
+        return Some(false);
+    };
+    if let Some(boolean) = expression.as_boolean_literal_expr() {
+        return Some(boolean.value);
+    }
+    static_string_list(expression).map(|names| names.contains(&parameter_name))
+}
+
+/// Extracts strings from a static pytest name string, list, or tuple.
+fn static_string_list(expression: &ast::Expr) -> Option<Vec<&str>> {
+    if let Some(string) = expression.as_string_literal_expr() {
+        return Some(
+            string
+                .value
+                .to_str()
+                .split(|character: char| character == ',' || character.is_whitespace())
+                .filter(|name| !name.is_empty())
+                .collect(),
+        );
+    }
+
+    let elements = expression
+        .as_list_expr()
+        .map(|list| list.elts.as_slice())
+        .or_else(|| {
+            expression
+                .as_tuple_expr()
+                .map(|tuple| tuple.elts.as_slice())
+        })?;
+    elements
+        .iter()
+        .map(|element| {
+            element
+                .as_string_literal_expr()
+                .map(|string| string.value.to_str())
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use insta::assert_snapshot;
+    use ruff_db::diagnostic::{
+        Annotation, Diagnostic, DiagnosticId, DisplayDiagnosticConfig, DisplayDiagnostics,
+        Severity, SubDiagnostic, SubDiagnosticSeverity,
+    };
+    use ruff_db::files::system_path_to_file;
+    use ruff_db::parsed::parsed_module;
+    use ruff_python_ast as ast;
+    use ty_python_core::definition::Definition;
+    use ty_python_core::semantic_index;
+
+    use super::fixture_bindings_for_parameter;
+    use crate::Db as _;
+    use crate::db::tests::{TestDb, TestDbBuilder};
+
+    #[test]
+    fn resolves_same_file_fixture_declarations_and_dependencies() {
+        let test = PytestTestCase::new(
+            "/src/test_example.py",
+            r#"
+import pytest
+from pytest import fixture as make_fixture, yield_fixture
+
+@pytest.fixture
+def database(): ...
+
+@make_fixture()
+def service(database): ...
+
+@yield_fixture()
+def legacy_cache(): ...
+
+def test_use(database, service, legacy_cache): ...
+"#,
+        );
+
+        let service = test.function("service");
+        let test_use = test.function("test_use");
+
+        assert_snapshot!(service.fixture_resolution("database"), @"
+        info[pytest-fixture]: Resolve fixture for parameter
+         --> src/test_example.py:9:13
+          |
+        9 | def service(database): ...
+          |             ^^^^^^^^ fixture requested here
+        info: Found 1 fixture
+         --> src/test_example.py:6:5
+          |
+        6 | def database(): ...
+          |     --------
+        ");
+
+        assert_snapshot!(test_use.fixture_resolution("database"), @"
+        info[pytest-fixture]: Resolve fixture for parameter
+          --> src/test_example.py:14:14
+           |
+        14 | def test_use(database, service, legacy_cache): ...
+           |              ^^^^^^^^ fixture requested here
+        info: Found 1 fixture
+         --> src/test_example.py:6:5
+          |
+        6 | def database(): ...
+          |     --------
+        ");
+
+        assert_snapshot!(test_use.fixture_resolution("service"), @"
+        info[pytest-fixture]: Resolve fixture for parameter
+          --> src/test_example.py:14:24
+           |
+        14 | def test_use(database, service, legacy_cache): ...
+           |                        ^^^^^^^ fixture requested here
+        info: Found 1 fixture
+         --> src/test_example.py:9:5
+          |
+        9 | def service(database): ...
+          |     -------
+        ");
+
+        assert_snapshot!(test_use.fixture_resolution("legacy_cache"), @"
+        info[pytest-fixture]: Resolve fixture for parameter
+          --> src/test_example.py:14:33
+           |
+        14 | def test_use(database, service, legacy_cache): ...
+           |                                 ^^^^^^^^^^^^ fixture requested here
+        info: Found 1 fixture
+          --> src/test_example.py:12:5
+           |
+        12 | def legacy_cache(): ...
+           |     ------------
+        ");
+    }
+
+    #[test]
+    fn honors_explicit_names_and_ignores_dynamic_names() {
+        let test = PytestTestCase::new(
+            "/src/test_example.py",
+            r#"
+import pytest
+
+fixture_name = "dynamic"
+
+@pytest.fixture(name="public_name")
+def implementation(): ...
+
+@pytest.fixture(name=fixture_name)
+def dynamic_implementation(): ...
+
+def test_use(public_name, implementation, dynamic): ...
+"#,
+        );
+
+        let test_use = test.function("test_use");
+
+        assert_snapshot!(test_use.fixture_resolution("public_name"), @"
+        info[pytest-fixture]: Resolve fixture for parameter
+          --> src/test_example.py:12:14
+           |
+        12 | def test_use(public_name, implementation, dynamic): ...
+           |              ^^^^^^^^^^^ fixture requested here
+        info: Found 1 fixture
+         --> src/test_example.py:7:5
+          |
+        7 | def implementation(): ...
+          |     --------------
+        ");
+
+        assert_snapshot!(test_use.fixture_resolution("implementation"), @"No fixture resolved for parameter `implementation`");
+        assert_snapshot!(test_use.fixture_resolution("dynamic"), @"No fixture resolved for parameter `dynamic`");
+    }
+
+    #[test]
+    fn prefers_class_fixtures_and_skips_method_receivers() {
+        let test = PytestTestCase::new(
+            "/src/test_example.py",
+            r#"
+import pytest
+
+@pytest.fixture
+def value(): ...
+
+class TestExample:
+    @pytest.fixture
+    def value(self): ...
+
+    @pytest.fixture
+    def dependent(self, value): ...
+
+    def test_use(self, value, dependent): ...
+"#,
+        );
+
+        let test_use = test.function("TestExample.test_use");
+        let dependent = test.function("TestExample.dependent");
+
+        assert_snapshot!(test_use.fixture_resolution("value"), @"
+        info[pytest-fixture]: Resolve fixture for parameter
+          --> src/test_example.py:14:24
+           |
+        14 |     def test_use(self, value, dependent): ...
+           |                        ^^^^^ fixture requested here
+        info: Found 1 fixture
+         --> src/test_example.py:9:9
+          |
+        9 |     def value(self): ...
+          |         -----
+        ");
+
+        assert_snapshot!(dependent.fixture_resolution("value"), @"
+        info[pytest-fixture]: Resolve fixture for parameter
+          --> src/test_example.py:12:25
+           |
+        12 |     def dependent(self, value): ...
+           |                         ^^^^^ fixture requested here
+        info: Found 1 fixture
+         --> src/test_example.py:9:9
+          |
+        9 |     def value(self): ...
+          |         -----
+        ");
+
+        assert_snapshot!(test_use.fixture_resolution("self"), @"No fixture resolved for parameter `self`");
+    }
+
+    #[test]
+    fn uses_module_fixture_for_same_name_class_override() {
+        let test = PytestTestCase::new(
+            "/src/test_example.py",
+            r#"
+import pytest
+
+@pytest.fixture
+def value(): ...
+
+class TestExample:
+    @pytest.fixture
+    def value(self, value): ...
+"#,
+        );
+
+        let class_fixture = test.function("TestExample.value");
+
+        assert_snapshot!(class_fixture.fixture_resolution("value"), @"
+        info[pytest-fixture]: Resolve fixture for parameter
+         --> src/test_example.py:9:21
+          |
+        9 |     def value(self, value): ...
+          |                     ^^^^^ fixture requested here
+        info: Found 1 fixture
+         --> src/test_example.py:5:5
+          |
+        5 | def value(): ...
+          |     -----
+        ");
+    }
+
+    #[test]
+    fn resolves_fixtures_in_test_class_bases() {
+        let test = PytestTestCase::new(
+            "/src/test_example.py",
+            r#"
+import pytest
+
+class Base:
+    @pytest.fixture
+    def inherited(self): ...
+
+class TestExample(Base):
+    def test_use(self, inherited): ...
+"#,
+        );
+
+        let test_use = test.function("TestExample.test_use");
+
+        assert_snapshot!(test_use.fixture_resolution("inherited"), @"
+        info[pytest-fixture]: Resolve fixture for parameter
+         --> src/test_example.py:9:24
+          |
+        9 |     def test_use(self, inherited): ...
+          |                        ^^^^^^^^^ fixture requested here
+        info: Found 1 fixture
+         --> src/test_example.py:6:9
+          |
+        6 |     def inherited(self): ...
+          |         ---------
+        ");
+    }
+
+    #[test]
+    fn follows_test_class_mro() {
+        let test = PytestTestCase::new(
+            "/src/test_example.py",
+            r#"
+import pytest
+
+class First:
+    @pytest.fixture(name="resource")
+    def first_provider(self): ...
+
+class Second:
+    @pytest.fixture(name="resource")
+    def second_provider(self): ...
+
+class TestExample(First, Second):
+    def test_use(self, resource): ...
+"#,
+        );
+
+        let test_use = test.function("TestExample.test_use");
+
+        assert_snapshot!(test_use.fixture_resolution("resource"), @"
+        info[pytest-fixture]: Resolve fixture for parameter
+          --> src/test_example.py:13:24
+           |
+        13 |     def test_use(self, resource): ...
+           |                        ^^^^^^^^ fixture requested here
+        info: Found 1 fixture
+         --> src/test_example.py:6:9
+          |
+        6 |     def first_provider(self): ...
+          |         --------------
+        ");
+    }
+
+    #[test]
+    fn classifies_only_supported_fixture_requests() {
+        let test = PytestTestCase::new(
+            "/src/test_example.py",
+            r#"
+import pytest
+
+@pytest.fixture
+def value(): ...
+
+def helper(value): ...
+
+def test_defaults(positional_only, /, value=None, *args, **kwargs): ...
+
+class Example:
+    def test_method(value): ...
+
+class TestNested:
+    class TestInner:
+        def test_method(self, value): ...
+"#,
+        );
+
+        let helper = test.function("helper");
+        let test_defaults = test.function("test_defaults");
+        let example_method = test.function("Example.test_method");
+        let nested_method = test.function("TestNested.TestInner.test_method");
+
+        assert_snapshot!(helper.fixture_resolution("value"), @"No fixture resolved for parameter `value`");
+        assert_snapshot!(test_defaults.fixture_resolution("positional_only"), @"No fixture resolved for parameter `positional_only`");
+        assert_snapshot!(test_defaults.fixture_resolution("value"), @"No fixture resolved for parameter `value`");
+        assert_snapshot!(test_defaults.fixture_resolution("args"), @"No fixture resolved for parameter `args`");
+        assert_snapshot!(test_defaults.fixture_resolution("kwargs"), @"No fixture resolved for parameter `kwargs`");
+        assert_snapshot!(example_method.fixture_resolution("value"), @"No fixture resolved for parameter `value`");
+        assert_snapshot!(nested_method.fixture_resolution("value"), @"No fixture resolved for parameter `value`");
+    }
+
+    #[test]
+    fn resolves_fixture_after_positional_only_method_receiver() {
+        let test = PytestTestCase::new(
+            "/src/test_example.py",
+            r#"
+import pytest
+
+@pytest.fixture
+def value(): ...
+
+class TestExample:
+    def test_method(self, /, value): ...
+"#,
+        );
+
+        let test_method = test.function("TestExample.test_method");
+
+        assert_snapshot!(test_method.fixture_resolution("value"), @"
+        info[pytest-fixture]: Resolve fixture for parameter
+         --> src/test_example.py:8:30
+          |
+        8 |     def test_method(self, /, value): ...
+          |                              ^^^^^ fixture requested here
+        info: Found 1 fixture
+         --> src/test_example.py:5:5
+          |
+        5 | def value(): ...
+          |     -----
+        ");
+    }
+
+    #[test]
+    fn excludes_direct_parameters_and_keeps_indirect_parameters() {
+        let test = PytestTestCase::new(
+            "/src/test_example.py",
+            r#"
+import pytest
+from pytest import mark as aliased_mark
+
+@pytest.fixture
+def value(): ...
+
+@pytest.fixture
+def other(): ...
+
+@pytest.mark.parametrize("value", [1])
+def test_direct(value): ...
+
+@pytest.mark.parametrize("value", [1], indirect=True)
+def test_indirect(value): ...
+
+@pytest.mark.parametrize("value, other", [(1, 2)], indirect=["value"])
+def test_mixed(value, other): ...
+
+@aliased_mark.parametrize("value", [1])
+def test_aliased_direct(value): ...
+
+@aliased_mark.parametrize("value", [1], indirect=True)
+def test_aliased_indirect(value): ...
+"#,
+        );
+
+        let test_direct = test.function("test_direct");
+        let test_indirect = test.function("test_indirect");
+        let test_mixed = test.function("test_mixed");
+        let test_aliased_direct = test.function("test_aliased_direct");
+        let test_aliased_indirect = test.function("test_aliased_indirect");
+
+        assert_snapshot!(test_direct.fixture_resolution("value"), @"No fixture resolved for parameter `value`");
+
+        assert_snapshot!(test_indirect.fixture_resolution("value"), @"
+        info[pytest-fixture]: Resolve fixture for parameter
+          --> src/test_example.py:15:19
+           |
+        15 | def test_indirect(value): ...
+           |                   ^^^^^ fixture requested here
+        info: Found 1 fixture
+         --> src/test_example.py:6:5
+          |
+        6 | def value(): ...
+          |     -----
+        ");
+
+        assert_snapshot!(test_mixed.fixture_resolution("value"), @"
+        info[pytest-fixture]: Resolve fixture for parameter
+          --> src/test_example.py:18:16
+           |
+        18 | def test_mixed(value, other): ...
+           |                ^^^^^ fixture requested here
+        info: Found 1 fixture
+         --> src/test_example.py:6:5
+          |
+        6 | def value(): ...
+          |     -----
+        ");
+
+        assert_snapshot!(test_mixed.fixture_resolution("other"), @"No fixture resolved for parameter `other`");
+        assert_snapshot!(test_aliased_direct.fixture_resolution("value"), @"No fixture resolved for parameter `value`");
+
+        assert_snapshot!(test_aliased_indirect.fixture_resolution("value"), @"
+        info[pytest-fixture]: Resolve fixture for parameter
+          --> src/test_example.py:24:27
+           |
+        24 | def test_aliased_indirect(value): ...
+           |                           ^^^^^ fixture requested here
+        info: Found 1 fixture
+         --> src/test_example.py:6:5
+          |
+        6 | def value(): ...
+          |     -----
+        ");
+    }
+
+    #[test]
+    fn requires_a_default_pytest_test_module_name() {
+        let test = PytestTestCase::new(
+            "/src/example.py",
+            r#"
+import pytest
+
+@pytest.fixture
+def value(): ...
+
+def test_use(value): ...
+"#,
+        );
+
+        let test_use = test.function("test_use");
+
+        assert_snapshot!(test_use.fixture_resolution("value"), @"No fixture resolved for parameter `value`");
+    }
+
+    struct PytestTestCase {
+        db: TestDb,
+        path: &'static str,
+    }
+
+    impl PytestTestCase {
+        fn new(path: &'static str, source: &'static str) -> Self {
+            Self {
+                db: pytest_db(path, source),
+                path,
+            }
+        }
+
+        fn function<'test>(&'test self, name: &str) -> PytestTestFunction<'test> {
+            PytestTestFunction {
+                test: self,
+                name: name.to_owned(),
+            }
+        }
+    }
+
+    struct PytestTestFunction<'test> {
+        test: &'test PytestTestCase,
+        name: String,
+    }
+
+    impl PytestTestFunction<'_> {
+        fn fixture_resolution(&self, parameter_name: &str) -> String {
+            let db = &self.test.db;
+            let parameter = self.parameter_definition(parameter_name);
+            let fixtures = fixture_bindings_for_parameter(db, parameter);
+            if fixtures.is_empty() {
+                return format!("No fixture resolved for parameter `{parameter_name}`");
+            }
+
+            let parameter_module = parsed_module(db, parameter.python_file(db)).load(db);
+            let mut diagnostic = Diagnostic::new(
+                DiagnosticId::lint("pytest-fixture"),
+                Severity::Info,
+                "Resolve fixture for parameter",
+            );
+            diagnostic.annotate(
+                Annotation::primary(parameter.focus_range(db, &parameter_module).into())
+                    .message("fixture requested here"),
+            );
+
+            let mut resolved = SubDiagnostic::new(
+                SubDiagnosticSeverity::Info,
+                format_args!(
+                    "Found {} fixture{}",
+                    fixtures.len(),
+                    if fixtures.len() == 1 { "" } else { "s" }
+                ),
+            );
+            for binding in fixtures {
+                let fixture = binding.fixture();
+                let module = parsed_module(db, fixture.python_file(db)).load(db);
+                resolved.annotate(Annotation::secondary(
+                    fixture.focus_range(db, &module).into(),
+                ));
+            }
+            diagnostic.sub(resolved);
+
+            DisplayDiagnostics::new(
+                db,
+                &DisplayDiagnosticConfig::new("ty").context(0),
+                &[diagnostic],
+            )
+            .to_string()
+            .replace('\\', "/")
+        }
+
+        fn parameter_definition<'db>(&'db self, parameter_name: &str) -> Definition<'db> {
+            let db = &self.test.db;
+            let file = system_path_to_file(db, self.test.path).expect("test file exists");
+            let file = db.program_file(file);
+            let module = parsed_module(db, file.python_file(db)).load(db);
+            let function = find_function(module.suite(), &self.name).expect("test function exists");
+            let index = semantic_index(db, file);
+            let parameter = function
+                .parameters
+                .iter()
+                .find(|candidate| candidate.name().as_str() == parameter_name)
+                .expect("test parameter exists");
+            match parameter {
+                ast::AnyParameterRef::Variadic(parameter) => {
+                    index.expect_single_definition(parameter)
+                }
+                ast::AnyParameterRef::NonVariadic(parameter) => {
+                    index.expect_single_definition(parameter)
+                }
+            }
+        }
+    }
+
+    fn find_function<'ast>(
+        statements: &'ast [ast::Stmt],
+        selector: &str,
+    ) -> Option<&'ast ast::StmtFunctionDef> {
+        if let Some((class_name, nested)) = selector.split_once('.') {
+            return statements.iter().find_map(|statement| {
+                let class = statement.as_class_def_stmt()?;
+                (class.name.as_str() == class_name)
+                    .then(|| find_function(&class.body, nested))
+                    .flatten()
+            });
+        }
+
+        statements.iter().find_map(|statement| {
+            statement
+                .as_function_def_stmt()
+                .filter(|function| function.name.as_str() == selector)
+        })
+    }
+
+    fn pytest_db(path: &'static str, source: &'static str) -> TestDb {
+        TestDbBuilder::new()
+            .with_third_party_packages()
+            .with_file(
+                "/.venv/lib/python3.13/site-packages/_pytest/__init__.pyi",
+                "",
+            )
+            .with_file(
+                "/.venv/lib/python3.13/site-packages/_pytest/mark/__init__.pyi",
+                "",
+            )
+            .with_file(
+                "/.venv/lib/python3.13/site-packages/_pytest/mark/structures.pyi",
+                r#"
+class MarkDecorator:
+    def __call__(self, *args: object, **kwargs: object) -> object: ...
+
+class MarkGenerator:
+    parametrize: MarkDecorator
+"#,
+            )
+            .with_file(
+                "/.venv/lib/python3.13/site-packages/_pytest/fixtures.pyi",
+                r#"
+from typing import Any, Callable
+
+def fixture(
+    function: Callable[..., Any] | None = ...,
+    *,
+    name: str | None = ...,
+) -> Any: ...
+
+def yield_fixture(
+    function: Callable[..., Any] | None = ...,
+    *,
+    name: str | None = ...,
+) -> Any: ...
+"#,
+            )
+            .with_file(
+                "/.venv/lib/python3.13/site-packages/pytest/__init__.pyi",
+                r#"
+from _pytest.fixtures import fixture as fixture, yield_fixture as yield_fixture
+from _pytest.mark.structures import MarkGenerator
+
+mark: MarkGenerator
+"#,
+            )
+            .with_file(path, source)
+            .build()
+            .expect("valid pytest test database")
+    }
+}
