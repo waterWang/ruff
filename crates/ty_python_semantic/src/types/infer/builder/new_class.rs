@@ -12,7 +12,9 @@ use crate::types::infer::builder::{
         DynamicClassKind, report_dynamic_mro_errors, report_inconsistent_dynamic_generic_bases,
     },
 };
-use crate::types::{KnownClass, SubclassOfType, Type, TypeContext, definition_expression_type};
+use crate::types::{
+    DisplaySettings, KnownClass, SubclassOfType, Type, TypeContext, definition_expression_type,
+};
 use ruff_python_ast::{self as ast, HasNodeIndex, NodeIndex};
 use ty_python_core::definition::Definition;
 
@@ -185,14 +187,23 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                 base2,
             }) = dynamic_class.try_metaclass(db)
             {
+                let settings = DisplaySettings::from_possibly_ambiguous_types(
+                    db,
+                    env,
+                    [
+                        Type::from(metaclass1),
+                        Type::from(base1),
+                        Type::from(metaclass2),
+                        Type::from(base2),
+                    ],
+                );
                 report_conflicting_metaclass_from_bases(
                     &self.context,
                     call_expr.into(),
                     dynamic_class.name(db),
-                    metaclass1,
-                    base1.display(db, env),
-                    metaclass2,
-                    base2.display(db, env),
+                    (metaclass1, base1.display_with(db, env, settings.clone())),
+                    (metaclass2, base2.display_with(db, env, settings.clone())),
+                    settings,
                 );
             }
         }

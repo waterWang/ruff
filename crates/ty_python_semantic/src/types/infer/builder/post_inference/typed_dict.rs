@@ -10,7 +10,7 @@ use rustc_hash::FxHashSet;
 use crate::{
     Db,
     types::{
-        ClassType, StaticClassLiteral, Type, TypedDictType,
+        ClassType, DisplaySettings, StaticClassLiteral, Type, TypedDictType,
         class::CodeGeneratorKind,
         context::InferContext,
         diagnostic::{
@@ -225,13 +225,22 @@ fn validate_typed_dict_openness<'db>(
                             env,
                             base_extra_items.declared_ty,
                         ) {
+                            let settings = DisplaySettings::from_possibly_ambiguous_types(
+                                db,
+                                env,
+                                [child_extra_items.declared_ty, base_extra_items.declared_ty],
+                            );
                             report_invalid_typed_dict_openness(
                                 context,
                                 class,
                                 format_args!(
                                     "Extra items type `{}` is not assignable to `{}` from base `{}`",
-                                    child_extra_items.declared_ty.display(db, env),
-                                    base_extra_items.declared_ty.display(db, env),
+                                    child_extra_items.declared_ty.display_with(
+                                        db,
+                                        env,
+                                        settings.clone()
+                                    ),
+                                    base_extra_items.declared_ty.display_with(db, env, settings),
                                     base.name(db),
                                 ),
                             );
@@ -248,13 +257,18 @@ fn validate_typed_dict_openness<'db>(
                             base_extra_items.declared_ty,
                         )
                 }) {
+                    let settings = DisplaySettings::from_possibly_ambiguous_types(
+                        db,
+                        env,
+                        [field.declared_ty, base_extra_items.declared_ty],
+                    );
                     report_invalid_typed_dict_openness(
                         context,
                         class,
                         format_args!(
                             "Item `{field_name}` of type `{}` is not assignable to extra items type `{}` from base `{}`",
-                            field.declared_ty.display(db, env),
-                            base_extra_items.declared_ty.display(db, env),
+                            field.declared_ty.display_with(db, env, settings.clone()),
+                            base_extra_items.declared_ty.display_with(db, env, settings),
                             base.name(db),
                         ),
                     );
@@ -391,23 +405,31 @@ impl std::fmt::Display for TypedDictFieldOverrideReason<'_> {
                 env,
                 child_ty,
                 base_ty,
-            } => write!(
-                f,
-                "Inherited read-only field type `{}` is not assignable from `{}`",
-                base_ty.display(*db, env),
-                child_ty.display(*db, env),
-            ),
+            } => {
+                let settings =
+                    DisplaySettings::from_possibly_ambiguous_types(*db, env, [*base_ty, *child_ty]);
+                write!(
+                    f,
+                    "Inherited read-only field type `{}` is not assignable from `{}`",
+                    base_ty.display_with(*db, env, settings.clone()),
+                    child_ty.display_with(*db, env, settings),
+                )
+            }
             Self::MutableTypeIncompatible {
                 db,
                 env,
                 child_ty,
                 base_ty,
-            } => write!(
-                f,
-                "Inherited mutable field type `{}` is incompatible with `{}`",
-                base_ty.display(*db, env),
-                child_ty.display(*db, env),
-            ),
+            } => {
+                let settings =
+                    DisplaySettings::from_possibly_ambiguous_types(*db, env, [*base_ty, *child_ty]);
+                write!(
+                    f,
+                    "Inherited mutable field type `{}` is incompatible with `{}`",
+                    base_ty.display_with(*db, env, settings.clone()),
+                    child_ty.display_with(*db, env, settings),
+                )
+            }
         }
     }
 }

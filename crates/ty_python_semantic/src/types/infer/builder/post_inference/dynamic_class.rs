@@ -1,5 +1,5 @@
 use crate::types::{
-    ClassLiteral, Type, binding_type,
+    ClassLiteral, DisplaySettings, Type, binding_type,
     class::{DynamicClassAnchor, DynamicMetaclassConflict, dynamic_class_bases_argument},
     context::InferContext,
     diagnostic::{
@@ -88,14 +88,23 @@ pub(crate) fn check_dynamic_class_definition<'db>(
         base2,
     }) = dynamic_class.try_metaclass(db)
     {
+        let settings = DisplaySettings::from_possibly_ambiguous_types(
+            db,
+            env,
+            [
+                Type::from(metaclass1),
+                Type::from(base1),
+                Type::from(metaclass2),
+                Type::from(base2),
+            ],
+        );
         report_conflicting_metaclass_from_bases(
             context,
             call_expr.into(),
             dynamic_class.name(db),
-            metaclass1,
-            base1.display(db, env),
-            metaclass2,
-            base2.display(db, env),
+            (metaclass1, base1.display_with(db, env, settings.clone())),
+            (metaclass2, base2.display_with(db, env, settings.clone())),
+            settings,
         );
     }
 }

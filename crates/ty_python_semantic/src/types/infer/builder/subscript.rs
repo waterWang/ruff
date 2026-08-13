@@ -29,7 +29,7 @@ use crate::types::typed_dict::{
 use crate::types::typevar::TypeVarSet;
 use crate::types::{
     BoundTypeVarInstance, CallArguments, CallDunderError, CallableBinding, CycleDetector,
-    DynamicType, InternedType, KnownClass, KnownInstanceType, LintDiagnosticGuard,
+    DisplaySettings, DynamicType, InternedType, KnownClass, KnownInstanceType, LintDiagnosticGuard,
     MemberLookupPolicy, Parameter, Parameters, SpecialFormType, StaticClassLiteral, Type,
     TypeAliasType, TypeAndQualifiers, TypeContext, TypeVarBoundOrConstraints, UnionType,
     UnionTypeInstance, any_over_type, todo_type,
@@ -1035,11 +1035,16 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                                     .context
                                     .report_lint(&INVALID_TYPE_ARGUMENTS, type_argument.node)
                                 {
+                                    let settings = DisplaySettings::from_possibly_ambiguous_types(
+                                        db,
+                                        env,
+                                        [provided_type, bound],
+                                    );
                                     let mut diagnostic = builder.into_diagnostic(format_args!(
                                         "Type `{}` is not assignable to upper bound `{}` \
                                             of type variable `{}`",
-                                        provided_type.display(db, env),
-                                        bound.display(db, env),
+                                        provided_type.display_with(db, env, settings.clone()),
+                                        bound.display_with(db, env, settings),
                                         typevar.identity(db).display(db),
                                     ));
                                     add_typevar_definition(db, &mut diagnostic, typevar);
@@ -1072,14 +1077,21 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                                     .context
                                     .report_lint(&INVALID_TYPE_ARGUMENTS, type_argument.node)
                                 {
+                                    let settings = DisplaySettings::from_possibly_ambiguous_types(
+                                        db,
+                                        env,
+                                        std::iter::once(provided_type).chain(
+                                            typevar_constraints.elements(db).iter().copied(),
+                                        ),
+                                    );
                                     let mut diagnostic = builder.into_diagnostic(format_args!(
                                         "Type `{}` does not satisfy constraints `{}` \
                                             of type variable `{}`",
-                                        provided_type.display(db, env),
+                                        provided_type.display_with(db, env, settings.clone()),
                                         typevar_constraints
                                             .elements(db)
                                             .iter()
-                                            .map(|c| c.display(db, env))
+                                            .map(|c| c.display_with(db, env, settings.clone()))
                                             .format("`, `"),
                                         typevar.identity(db).display(db),
                                     ));
@@ -1824,16 +1836,21 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                                 .context
                                 .report_lint(&INVALID_ASSIGNMENT, rhs_value_node)
                         {
+                            let settings = DisplaySettings::from_possibly_ambiguous_types(
+                                db,
+                                env,
+                                [rhs_value_ty, slice_ty, object_ty, expected_ty],
+                            );
                             let mut diagnostic = builder.into_diagnostic(format_args!(
                                 "Cannot assign value of type `{}` to key of type `{}` \
                                 on TypedDict `{}`",
-                                rhs_value_ty.display(db, env),
-                                slice_ty.display(db, env),
-                                object_ty.display(db, env),
+                                rhs_value_ty.display_with(db, env, settings.clone()),
+                                slice_ty.display_with(db, env, settings.clone()),
+                                object_ty.display_with(db, env, settings.clone()),
                             ));
                             diagnostic.set_primary_annotation_message(format_args!(
                                 "Expected value assignable to `{}`",
-                                expected_ty.display(db, env)
+                                expected_ty.display_with(db, env, settings)
                             ));
                             attach_original_type_info(&mut diagnostic);
                         }
@@ -1841,8 +1858,15 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     }
 
                     let rhs_value_ty = infer_rhs_value(self, TypeContext::default());
-                    let assigned_d = rhs_value_ty.display(db, env);
-                    let value_d = object_ty.display(db, env);
+                    let settings = DisplaySettings::from_possibly_ambiguous_types(
+                        db,
+                        env,
+                        [rhs_value_ty, slice_ty, object_ty]
+                            .into_iter()
+                            .chain(full_object_ty),
+                    );
+                    let assigned_d = rhs_value_ty.display_with(db, env, settings.clone());
+                    let value_d = object_ty.display_with(db, env, settings.clone());
 
                     if slice_ty.is_assignable_to(db, env, Type::literal_string())
                         && !slice_ty.is_equivalent_to(db, env, Type::literal_string())
@@ -1854,7 +1878,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                             let mut diagnostic = builder.into_diagnostic(format_args!(
                                 "Cannot assign value of type `{assigned_d}` to key of type `{}` \
                                 on TypedDict `{value_d}`",
-                                slice_ty.display(db, env)
+                                slice_ty.display_with(db, env, settings.clone())
                             ));
                             attach_original_type_info(&mut diagnostic);
                         }
@@ -1866,7 +1890,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                             let mut diagnostic = builder.into_diagnostic(format_args!(
                                 "TypedDict `{value_d}` can only be subscripted \
                                 with a string literal key, got key of type `{}`.",
-                                slice_ty.display(db, env)
+                                slice_ty.display_with(db, env, settings.clone())
                             ));
                             attach_original_type_info(&mut diagnostic);
                         }
@@ -1970,11 +1994,17 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                                     && let Some(builder) =
                                         self.context.report_lint(&CALL_NON_CALLABLE, target)
                                 {
+                                    let callable_ty = bindings.callable_type();
+                                    let settings = DisplaySettings::from_possibly_ambiguous_types(
+                                        db,
+                                        env,
+                                        [callable_ty, object_ty].into_iter().chain(full_object_ty),
+                                    );
                                     let mut diagnostic = builder.into_diagnostic(format_args!(
                                         "Method `__setitem__` of type `{}` is not callable \
                                              on object of type `{}`",
-                                        bindings.callable_type().display(db, env),
-                                        object_ty.display(db, env),
+                                        callable_ty.display_with(db, env, settings.clone()),
+                                        object_ty.display_with(db, env, settings),
                                     ));
                                     attach_original_type_info(&mut diagnostic);
                                 }
@@ -2004,14 +2034,22 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                                             target.range.cover(rhs_value_node.range()),
                                         )
                                     {
-                                        let assigned_d = rhs_value_ty.display(db, env);
-                                        let object_d = object_ty.display(db, env);
+                                        let settings =
+                                            DisplaySettings::from_possibly_ambiguous_types(
+                                                db,
+                                                env,
+                                                [rhs_value_ty, object_ty, slice_ty],
+                                            );
+                                        let assigned_d =
+                                            rhs_value_ty.display_with(db, env, settings.clone());
+                                        let object_d =
+                                            object_ty.display_with(db, env, settings.clone());
 
                                         let mut diagnostic = builder.into_diagnostic(format_args!(
                                             "Invalid subscript assignment with key of type `{}` \
                                             and value of type `{assigned_d}` \
                                             on object of type `{object_d}`",
-                                            slice_ty.display(db, env),
+                                            slice_ty.display_with(db, env, settings.clone()),
                                         ));
 
                                         // Special diagnostic for dictionaries
@@ -2027,8 +2065,16 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                                                         .secondary(target.slice.as_ref())
                                                         .message(format_args!(
                                                             "Expected key of type `{}`, got `{}`",
-                                                            expected_key_ty.display(db, env),
-                                                            slice_ty.display(db, env),
+                                                            expected_key_ty.display_with(
+                                                                db,
+                                                                env,
+                                                                settings.clone(),
+                                                            ),
+                                                            slice_ty.display_with(
+                                                                db,
+                                                                env,
+                                                                settings.clone(),
+                                                            ),
                                                         )),
                                                 );
                                             }
@@ -2042,8 +2088,16 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                                                     self.context.secondary(rhs_value_node).message(
                                                         format_args!(
                                                             "Expected value of type `{}`, got `{}`",
-                                                            expected_value_ty.display(db, env),
-                                                            rhs_value_ty.display(db, env),
+                                                            expected_value_ty.display_with(
+                                                                db,
+                                                                env,
+                                                                settings.clone(),
+                                                            ),
+                                                            rhs_value_ty.display_with(
+                                                                db,
+                                                                env,
+                                                                settings.clone(),
+                                                            ),
                                                         ),
                                                     ),
                                                 );
@@ -2059,11 +2113,17 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                                     && let Some(builder) =
                                         self.context.report_lint(&CALL_NON_CALLABLE, target)
                                 {
+                                    let callable_ty = bindings.callable_type();
+                                    let settings = DisplaySettings::from_possibly_ambiguous_types(
+                                        db,
+                                        env,
+                                        [callable_ty, object_ty].into_iter().chain(full_object_ty),
+                                    );
                                     let mut diagnostic = builder.into_diagnostic(format_args!(
                                         "Method `__setitem__` of type `{}` may not be callable \
                                         on object of type `{}`",
-                                        bindings.callable_type().display(db, env),
-                                        object_ty.display(db, env),
+                                        callable_ty.display_with(db, env, settings.clone()),
+                                        object_ty.display_with(db, env, settings),
                                     ));
                                     attach_original_type_info(&mut diagnostic);
                                 }
@@ -2232,11 +2292,17 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                                 if let Some(builder) =
                                     self.context.report_lint(&CALL_NON_CALLABLE, target)
                                 {
+                                    let callable_ty = bindings.callable_type();
+                                    let settings = DisplaySettings::from_possibly_ambiguous_types(
+                                        db,
+                                        env,
+                                        [callable_ty, object_ty].into_iter().chain(full_object_ty),
+                                    );
                                     let mut diagnostic = builder.into_diagnostic(format_args!(
                                         "Method `__delitem__` of type `{}` \
                                         is not callable on object of type `{}`",
-                                        bindings.callable_type().display(db, env),
-                                        object_ty.display(db, env),
+                                        callable_ty.display_with(db, env, settings.clone()),
+                                        object_ty.display_with(db, env, settings),
                                     ));
                                     attach_original_type_info(&mut diagnostic);
                                 }
@@ -2287,14 +2353,31 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                                         if let Some(builder) =
                                             self.context.report_lint(&INVALID_ARGUMENT_TYPE, target)
                                         {
+                                            let callable_ty = bindings.callable_type();
+                                            let settings =
+                                                DisplaySettings::from_possibly_ambiguous_types(
+                                                    db,
+                                                    env,
+                                                    [callable_ty, slice_ty, object_ty]
+                                                        .into_iter()
+                                                        .chain(full_object_ty),
+                                                );
                                             let mut diagnostic =
                                                 builder.into_diagnostic(format_args!(
                                                     "Method `__delitem__` of type `{}` \
                                                     cannot be called with key of type \
                                                     `{}` on object of type `{}`",
-                                                    bindings.callable_type().display(db, env),
-                                                    slice_ty.display(db, env),
-                                                    object_ty.display(db, env),
+                                                    callable_ty.display_with(
+                                                        db,
+                                                        env,
+                                                        settings.clone()
+                                                    ),
+                                                    slice_ty.display_with(
+                                                        db,
+                                                        env,
+                                                        settings.clone()
+                                                    ),
+                                                    object_ty.display_with(db, env, settings),
                                                 ));
                                             attach_original_type_info(&mut diagnostic);
                                         }
@@ -2304,13 +2387,22 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                                     if let Some(builder) =
                                         self.context.report_lint(&INVALID_ARGUMENT_TYPE, target)
                                     {
+                                        let callable_ty = bindings.callable_type();
+                                        let settings =
+                                            DisplaySettings::from_possibly_ambiguous_types(
+                                                db,
+                                                env,
+                                                [callable_ty, slice_ty, object_ty]
+                                                    .into_iter()
+                                                    .chain(full_object_ty),
+                                            );
                                         let mut diagnostic = builder.into_diagnostic(format_args!(
                                             "Method `__delitem__` of type `{}` cannot \
                                             be called with key of type `{}` on \
                                             object of type `{}`",
-                                            bindings.callable_type().display(db, env),
-                                            slice_ty.display(db, env),
-                                            object_ty.display(db, env),
+                                            callable_ty.display_with(db, env, settings.clone()),
+                                            slice_ty.display_with(db, env, settings.clone()),
+                                            object_ty.display_with(db, env, settings),
                                         ));
                                         attach_original_type_info(&mut diagnostic);
                                     }
@@ -2320,11 +2412,17 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                                 if let Some(builder) =
                                     self.context.report_lint(&CALL_NON_CALLABLE, target)
                                 {
+                                    let callable_ty = bindings.callable_type();
+                                    let settings = DisplaySettings::from_possibly_ambiguous_types(
+                                        db,
+                                        env,
+                                        [callable_ty, object_ty].into_iter().chain(full_object_ty),
+                                    );
                                     let mut diagnostic = builder.into_diagnostic(format_args!(
                                         "Method `__delitem__` of type `{}` may not be \
                                         callable on object of type `{}`",
-                                        bindings.callable_type().display(db, env),
-                                        object_ty.display(db, env),
+                                        callable_ty.display_with(db, env, settings.clone()),
+                                        object_ty.display_with(db, env, settings),
                                     ));
                                     attach_original_type_info(&mut diagnostic);
                                 }

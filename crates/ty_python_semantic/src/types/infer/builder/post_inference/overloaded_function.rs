@@ -9,12 +9,12 @@ use crate::{
     Db,
     place::{DefinedPlace, Definedness, Place, place_from_bindings},
     types::{
-        CallableType, KnownClass, Type,
+        CallableType, DisplaySettings, KnownClass, Type,
         context::InferContext,
         diagnostic::INVALID_OVERLOAD,
         function::{FunctionDecorators, FunctionType, KnownFunction, OverloadLiteral},
         infer::original_class_type,
-        signatures::{ParameterConsistency, ReturnTypeConsistency},
+        signatures::{Parameter, ParameterConsistency, ReturnTypeConsistency},
     },
 };
 use ty_python_core::{
@@ -408,20 +408,40 @@ fn check_non_generic_overload_implementation_consistency<'db>(
         let Some(builder) = context.report_lint(&INVALID_OVERLOAD, &function_node.name) else {
             continue;
         };
+        let settings = DisplaySettings::from_possibly_ambiguous_types(
+            db,
+            env,
+            implementation_signature
+                .parameters()
+                .iter()
+                .map(Parameter::annotated_type)
+                .chain(std::iter::once(implementation_signature.return_ty))
+                .chain(
+                    overload_signature
+                        .parameters()
+                        .iter()
+                        .map(Parameter::annotated_type),
+                )
+                .chain(std::iter::once(overload_signature.return_ty)),
+        );
         let mut diagnostic = builder.into_diagnostic(format_args!("{message}"));
         if let Some(error_context) = parameter_error_context {
             diagnostic.info(format_args!(
                 "Implementation signature `{}` is not assignable to overload signature `{}`",
-                implementation_signature.display(db, env),
-                overload_signature.display(db, env),
+                implementation_signature.display_with(db, env, settings.clone()),
+                overload_signature.display_with(db, env, settings.clone()),
             ));
             error_context.attach_to(db, env, &mut diagnostic);
         }
         if let Some(error_context) = return_type_error_context {
             diagnostic.info(format_args!(
                 "Overload returns `{}`, which is not assignable to implementation return type `{}`",
-                overload_signature.return_ty.display(db, env),
-                implementation_signature.return_ty.display(db, env),
+                overload_signature
+                    .return_ty
+                    .display_with(db, env, settings.clone()),
+                implementation_signature
+                    .return_ty
+                    .display_with(db, env, settings),
             ));
             error_context.attach_to(db, env, &mut diagnostic);
         }

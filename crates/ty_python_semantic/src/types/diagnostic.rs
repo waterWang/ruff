@@ -1670,7 +1670,7 @@ pub(super) fn report_invalid_assignment<'db>(
         format_args!(
             "Object of type `{}` is not assignable to `{}`",
             value_ty.display_with(db, env, settings.clone()),
-            target_ty.display_with(db, env, settings)
+            target_ty.display_with(db, env, settings.clone())
         ),
     ) else {
         return;
@@ -1710,14 +1710,14 @@ pub(super) fn report_invalid_assignment<'db>(
                 // Otherwise, annotate the target with its declared type.
                 diag.annotate(context.secondary(target_node).message(format_args!(
                     "Declared type `{}`",
-                    target_ty.display(db, env)
+                    target_ty.display_with(db, env, settings.clone())
                 )));
             }
         }
 
         diag.set_primary_annotation_message(format_args!(
             "Incompatible value of type `{}`",
-            value_ty.display(db, env),
+            value_ty.display_with(db, env, settings),
         ));
 
         let error_context = value_ty.assignability_error_context(db, env, target_ty);
@@ -1747,13 +1747,14 @@ pub(super) fn report_invalid_attribute_assignment(
     // diagnostic being emitted here.
 
     let env = &context.program_environment();
+    let settings = DisplaySettings::from_possibly_ambiguous_types(db, env, [source_ty, target_ty]);
     let Some(mut diag) = report_invalid_assignment_with_message(
         context,
         range,
         format_args!(
             "Object of type `{}` is not assignable to attribute `{attribute_name}` of type `{}`",
-            source_ty.display(db, env),
-            target_ty.display(db, env),
+            source_ty.display_with(db, env, settings.clone()),
+            target_ty.display_with(db, env, settings),
         ),
     ) else {
         return;
@@ -1802,6 +1803,8 @@ pub(super) fn report_bad_dunder_get_call<'db>(
             ));
         }
     } else {
+        let settings =
+            DisplaySettings::from_possibly_ambiguous_types(db, env, [object_type, descriptor_type]);
         failure.report_diagnostics_with_override(
             context,
             target.into(),
@@ -1809,11 +1812,11 @@ pub(super) fn report_bad_dunder_get_call<'db>(
                 lint: &INVALID_ATTRIBUTE_ACCESS,
                 message: format!(
                     "Invalid access to descriptor attribute `{attribute}` on type `{}`",
-                    object_type.display(db, env),
+                    object_type.display_with(db, env, settings.clone()),
                 ),
                 info: &format!(
                     "This access implicitly calls `__get__` on a descriptor of type `{}`",
-                    descriptor_type.display(db, env),
+                    descriptor_type.display_with(db, env, settings),
                 ),
                 argument_ranges: &[target.range(), target.value.range(), target.value.range()],
             },
@@ -1911,6 +1914,8 @@ pub(super) fn report_bad_dunder_set_call<'db>(
         } else {
             &[target.value.range(), value.range()][..]
         };
+        let settings =
+            DisplaySettings::from_possibly_ambiguous_types(db, env, [object_type, descriptor_type]);
         dunder_set_failure.report_diagnostics_with_override(
             context,
             target.into(),
@@ -1918,11 +1923,11 @@ pub(super) fn report_bad_dunder_set_call<'db>(
                 lint: &INVALID_ASSIGNMENT,
                 message: format!(
                     "Invalid assignment to data descriptor attribute `{attribute}` on type `{}`",
-                    object_type.display(db, env)
+                    object_type.display_with(db, env, settings.clone())
                 ),
                 info: &format!(
                     "This assignment implicitly calls `__set__` on a descriptor of type `{}`",
-                    descriptor_type.display(db, env)
+                    descriptor_type.display_with(db, env, settings)
                 ),
                 argument_ranges,
             },
@@ -2395,17 +2400,18 @@ pub(super) fn report_invalid_exception_tuple_caught<'db, 'ast>(
     };
 
     let env = &context.program_environment();
+    let settings = DisplaySettings::from_possibly_ambiguous_types(db, env, [node_type]);
     let mut diagnostic = builder.into_diagnostic("Invalid tuple caught in an exception handler");
     diagnostic.set_concise_message(format_args!(
         "Cannot catch object of type `{}` in an exception handler",
-        node_type.display(db, env)
+        node_type.display_with(db, env, settings.clone())
     ));
 
     for (sub_node, ty) in invalid_tuple_nodes {
         let span = context.span(sub_node);
         diagnostic.annotate(Annotation::secondary(span.clone()).message(format_args!(
             "Invalid element of type `{}`",
-            ty.display(db, env)
+            ty.display_with(db, env, settings.clone())
         )));
         if ty.is_notimplemented(context.db()) {
             diagnostic.annotate(
@@ -2507,18 +2513,27 @@ pub(crate) fn report_instance_layout_conflict(
 ) {
     debug_assert!(disjoint_bases.len() > 1);
 
-    let db = context.db();
-
     let Some(builder) = context.report_lint(&INSTANCE_LAYOUT_CONFLICT, header_range) else {
         return;
     };
+
+    let db = context.db();
+    let env = context.program_environment();
+    let settings = DisplaySettings::from_possibly_ambiguous_types(
+        db,
+        env,
+        disjoint_bases
+            .0
+            .iter()
+            .flat_map(|(base, info)| [Type::from(base.class), Type::from(info.originating_base)]),
+    );
 
     let mut diagnostic = builder
         .into_diagnostic("Class will raise `TypeError` at runtime due to incompatible bases");
 
     diagnostic.set_primary_annotation_message(format_args!(
         "Bases {} cannot be combined in multiple inheritance",
-        disjoint_bases.describe_problematic_class_bases(db)
+        disjoint_bases.describe_problematic_class_bases(db, &settings)
     ));
 
     let mut subdiagnostic = SubDiagnostic::new(
@@ -2546,14 +2561,14 @@ pub(crate) fn report_instance_layout_conflict(
                     annotation = annotation.message(format_args!(
                         "`{base}` instances have a distinct memory layout \
                         because `{base}` defines non-empty `__slots__`",
-                        base = originating_base.name(db)
+                        base = originating_base.display_name_with(db, settings.clone())
                     ));
                 }
                 DisjointBaseKind::DisjointBaseDecorator => {
                     annotation = annotation.message(format_args!(
                         "`{base}` instances have a distinct memory layout \
                         because of the way `{base}` is implemented in a C extension",
-                        base = originating_base.name(db)
+                        base = originating_base.display_name_with(db, settings.clone())
                     ));
                 }
             }
@@ -2562,8 +2577,8 @@ pub(crate) fn report_instance_layout_conflict(
             annotation = annotation.message(format_args!(
                 "`{base}` instances have a distinct memory layout \
                 because `{base}` inherits from `{disjoint_base}`",
-                base = originating_base.name(db),
-                disjoint_base = disjoint_base.class.name(db)
+                base = originating_base.display_name_with(db, settings.clone()),
+                disjoint_base = disjoint_base.class.display_name_with(db, settings.clone())
             ));
             subdiagnostic.annotate(annotation);
 
@@ -2573,14 +2588,14 @@ pub(crate) fn report_instance_layout_conflict(
                 DisjointBaseKind::DefinesSlots => additional_annotation.message(format_args!(
                     "`{disjoint_base}` instances have a distinct memory layout \
                     because `{disjoint_base}` defines non-empty `__slots__`",
-                    disjoint_base = disjoint_base.class.name(db),
+                    disjoint_base = disjoint_base.class.display_name_with(db, settings.clone()),
                 )),
 
                 DisjointBaseKind::DisjointBaseDecorator => {
                     additional_annotation.message(format_args!(
                         "`{disjoint_base}` instances have a distinct memory layout \
                         because of the way `{disjoint_base}` is implemented in a C extension",
-                        disjoint_base = disjoint_base.class.name(db),
+                        disjoint_base = disjoint_base.class.display_name_with(db, settings.clone()),
                     ))
                 }
             };
@@ -2594,27 +2609,30 @@ pub(crate) fn report_instance_layout_conflict(
 
 /// Emit a diagnostic for a metaclass conflict where both conflicting metaclasses
 /// are inherited from base classes.
-pub(super) fn report_conflicting_metaclass_from_bases(
-    context: &InferContext,
+pub(super) fn report_conflicting_metaclass_from_bases<'db>(
+    context: &InferContext<'db, '_>,
     node: AnyNodeRef,
     class_name: &str,
-    metaclass1: ClassType,
-    base1: impl std::fmt::Display,
-    metaclass2: ClassType,
-    base2: impl std::fmt::Display,
+    first: (ClassType<'db>, impl std::fmt::Display),
+    second: (ClassType<'db>, impl std::fmt::Display),
+    settings: DisplaySettings<'db>,
 ) {
     let Some(builder) = context.report_lint(&CONFLICTING_METACLASS, node) else {
         return;
     };
     let db = context.db();
+    let (metaclass1, base1) = first;
+    let (metaclass2, base2) = second;
     builder.into_diagnostic(format_args!(
         "The metaclass of a derived class (`{class_name}`) \
             must be a subclass of the metaclasses of all its bases, \
             but `{metaclass1}` (metaclass of base class `{base1}`) \
             and `{metaclass2}` (metaclass of base class `{base2}`) \
             have no subclass relationship",
-        metaclass1 = metaclass1.name(db),
-        metaclass2 = metaclass2.name(db),
+        metaclass1 = metaclass1
+            .class_literal(db)
+            .display_name_with(db, settings.clone()),
+        metaclass2 = metaclass2.class_literal(db).display_name_with(db, settings),
     ));
 }
 
@@ -2643,8 +2661,15 @@ impl<'db> IncompatibleBases<'db> {
     }
 
     /// List the problematic class bases in a human-readable format.
-    fn describe_problematic_class_bases(&self, db: &dyn Db) -> String {
-        let bad_base_names = self.0.values().map(|info| info.originating_base.name(db));
+    fn describe_problematic_class_bases(
+        &self,
+        db: &'db dyn Db,
+        settings: &DisplaySettings<'db>,
+    ) -> String {
+        let bad_base_names = self.0.values().map(|info| {
+            info.originating_base
+                .display_name_with(db, settings.clone())
+        });
 
         format_enumeration(bad_base_names)
     }
@@ -2864,8 +2889,9 @@ pub(crate) fn report_invalid_match_args_type<T: Ranged>(
         return;
     };
     let env = &context.program_environment();
-    let class_display = cls_ty.display(db, env);
-    let match_args_display = match_args_ty.display(db, env);
+    let settings = DisplaySettings::from_possibly_ambiguous_types(db, env, [cls_ty, match_args_ty]);
+    let class_display = cls_ty.display_with(db, env, settings.clone());
+    let match_args_display = match_args_ty.display_with(db, env, settings);
     builder.into_diagnostic(format_args!(
         "`__match_args__` for `{class_display}` must be an exact tuple, not `{match_args_display}`"
     ));
@@ -3491,10 +3517,15 @@ pub(crate) fn report_invalid_key_on_typed_dict<'db>(
     let db = context.db();
     if let Some(builder) = context.report_lint(&INVALID_KEY, key_node) {
         let env = &context.program_environment();
+        let settings = DisplaySettings::from_possibly_ambiguous_types(
+            db,
+            env,
+            [typed_dict_ty, key_ty].into_iter().chain(full_object_ty),
+        );
         match key_ty.as_string_literal() {
             Some(key) => {
                 let key = key.value(db);
-                let typed_dict_name = typed_dict_ty.display(db, env);
+                let typed_dict_name = typed_dict_ty.display_with(db, env, settings.clone());
 
                 let mut diagnostic = builder.into_diagnostic(format_args!(
                     "Unknown key \"{key}\" for TypedDict `{typed_dict_name}`",
@@ -3508,7 +3539,7 @@ pub(crate) fn report_invalid_key_on_typed_dict<'db>(
                         } else {
                             "intersection"
                         },
-                        full_object_ty = full_object_ty.display(db, env)
+                        full_object_ty = full_object_ty.display_with(db, env, settings.clone())
                     ))
                 } else {
                     context
@@ -3549,7 +3580,7 @@ pub(crate) fn report_invalid_key_on_typed_dict<'db>(
                         diagnostic.set_concise_message(format_args!(
                             "Unknown key \"{key}\" for TypedDict `{typed_dict_name}` \
                             (subscripted object has type `{full_ty}`)",
-                            full_ty = full_ty.display(db, env),
+                            full_ty = full_ty.display_with(db, env, settings.clone()),
                         ));
                     } else {
                         diagnostic.set_concise_message(format_args!(
@@ -3562,14 +3593,14 @@ pub(crate) fn report_invalid_key_on_typed_dict<'db>(
                 let mut diagnostic = builder.into_diagnostic(format_args!(
                     "TypedDict `{}` can only be subscripted with a string literal key, \
                      got key of type `{}`",
-                    typed_dict_ty.display(db, env),
-                    key_ty.display(db, env),
+                    typed_dict_ty.display_with(db, env, settings.clone()),
+                    key_ty.display_with(db, env, settings.clone()),
                 ));
 
                 if let Some(full_object_ty) = full_object_ty {
                     diagnostic.info(format_args!(
                         "The full type of the subscripted object is `{}`",
-                        full_object_ty.display(db, env)
+                        full_object_ty.display_with(db, env, settings)
                     ));
                 }
             }
@@ -3991,6 +4022,14 @@ pub(crate) fn report_inconsistent_generic_bases<'db>(
                         "Inconsistent type arguments for `{}` among class bases",
                         origin.name(db)
                     ));
+                    let settings = DisplaySettings::from_possibly_ambiguous_types(
+                        db,
+                        env,
+                        [
+                            Type::GenericAlias(earlier_alias),
+                            Type::GenericAlias(supercls_alias),
+                        ],
+                    );
                     let later_is_direct = matches!(
                         base,
                         Type::GenericAlias(alias) if alias.origin(db) == origin
@@ -4002,41 +4041,41 @@ pub(crate) fn report_inconsistent_generic_bases<'db>(
                     ) {
                         diagnostic.annotate(context.secondary(earlier_base).message(format_args!(
                             "Earlier class base inherits from `{}`",
-                            earlier_alias.display(db, env)
+                            earlier_alias.display_with(db, env, settings.clone())
                         )));
                         let later_annotation = context.secondary(later_base);
                         diagnostic.annotate(if later_is_direct {
                             later_annotation.message(format_args!(
                                 "Later class base is `{}`",
-                                supercls_alias.display(db, env)
+                                supercls_alias.display_with(db, env, settings.clone())
                             ))
                         } else {
                             later_annotation.message(format_args!(
                                 "Later class base inherits from `{}`",
-                                supercls_alias.display(db, env)
+                                supercls_alias.display_with(db, env, settings.clone())
                             ))
                         });
                     } else {
                         diagnostic.info(format_args!(
                             "Earlier class base inherits from `{}`",
-                            earlier_alias.display(db, env)
+                            earlier_alias.display_with(db, env, settings.clone())
                         ));
                         if later_is_direct {
                             diagnostic.info(format_args!(
                                 "Later class base is `{}`",
-                                supercls_alias.display(db, env)
+                                supercls_alias.display_with(db, env, settings.clone())
                             ));
                         } else {
                             diagnostic.info(format_args!(
                                 "Later class base inherits from `{}`",
-                                supercls_alias.display(db, env)
+                                supercls_alias.display_with(db, env, settings.clone())
                             ));
                         }
                     }
                     diagnostic.set_concise_message(format_args!(
                         "Inconsistent type arguments: class cannot inherit from both `{}` and `{}`",
-                        supercls_alias.display(db, env),
-                        earlier_alias.display(db, env)
+                        supercls_alias.display_with(db, env, settings.clone()),
+                        earlier_alias.display_with(db, env, settings)
                     ));
                     return true;
                 }

@@ -8800,7 +8800,6 @@ impl<'db> BindingError<'db> {
                     return;
                 };
                 let argument_type = error.argument_type();
-                let argument_ty_display = argument_type.display(db, env);
 
                 let mut diag = builder.into_diagnostic(format_args!(
                     "Argument{} is incorrect",
@@ -8813,32 +8812,41 @@ impl<'db> BindingError<'db> {
                     SpecializationError::MismatchedBound { bound_typevar, .. } => {
                         let typevar = bound_typevar.typevar(context.db());
                         let typevar_name = typevar.name(context.db());
+                        let bound = typevar.upper_bound(db, env).expect(
+                            "type variable should have an upper bound if this error occurs",
+                        );
+                        let settings = DisplaySettings::from_possibly_ambiguous_types(
+                            db,
+                            env,
+                            [argument_type, bound],
+                        );
                         diag.set_primary_annotation_message(format_args!(
-                            "Argument type `{argument_ty_display}` does not \
+                            "Argument type `{}` does not \
                                 satisfy upper bound `{}` of type variable `{typevar_name}`",
-                            typevar
-                                .upper_bound(db, env)
-                                .expect(
-                                    "type variable should have an upper bound if this error occurs"
-                                )
-                                .display(db, env)
+                            argument_type.display_with(db, env, settings.clone()),
+                            bound.display_with(db, env, settings),
                         ));
                     }
                     SpecializationError::MismatchedConstraint { bound_typevar, .. } => {
                         let typevar = bound_typevar.typevar(context.db());
                         let typevar_name = typevar.name(context.db());
+                        let constraints = typevar
+                            .constraints(db, env)
+                            .expect("type variable should have constraints if this error occurs");
+                        let settings = DisplaySettings::from_possibly_ambiguous_types(
+                            db,
+                            env,
+                            std::iter::once(argument_type).chain(constraints.iter().copied()),
+                        );
                         diag.set_primary_annotation_message(format_args!(
-                            "Argument type `{argument_ty_display}` does not \
+                            "Argument type `{}` does not \
                                 satisfy constraints ({}) of type variable `{typevar_name}`",
-                            typevar
-                                .constraints(db, env)
-                                .expect(
-                                    "type variable should have constraints if this error occurs"
-                                )
+                            argument_type.display_with(db, env, settings.clone()),
+                            constraints
                                 .iter()
                                 .format_with(", ", |ty, f| f(&format_args!(
                                     "`{}`",
-                                    ty.display(db, env)
+                                    ty.display_with(db, env, settings.clone())
                                 )))
                         ));
                     }

@@ -179,12 +179,18 @@ impl<'db> ErrorContext<'db> {
         relation: TypeRelation,
         help_messages: &mut FxOrderSet<HelpMessages>,
     ) -> Option<String> {
-        let typed_dict_name = |typed_dict: &TypedDictType<'db>| match typed_dict {
-            TypedDictType::Class(class) => format!("TypedDict `{}`", class.name(db)),
-            TypedDictType::Synthesized(_) => {
-                Type::TypedDict(*typed_dict).display(db, env).to_string()
-            }
-        };
+        let typed_dict_name =
+            |typed_dict: &TypedDictType<'db>, settings: &DisplaySettings<'db>| match typed_dict {
+                TypedDictType::Class(class) => format!(
+                    "TypedDict `{}`",
+                    class
+                        .class_literal(db)
+                        .display_name_with(db, settings.clone())
+                ),
+                TypedDictType::Synthesized(_) => Type::TypedDict(*typed_dict)
+                    .display_with(db, env, settings.clone())
+                    .to_string(),
+            };
 
         Some(match self {
             Self::Empty => {
@@ -226,26 +232,45 @@ impl<'db> ErrorContext<'db> {
                 source,
                 element,
                 intersection,
-            } => format!(
-                "type `{}` is not {} element `{}` of intersection `{}`",
-                source.display(db, env),
-                relation.description(),
-                element.display(db, env),
-                intersection.display(db, env),
-            ),
+            } => {
+                let settings = DisplaySettings::from_possibly_ambiguous_types(
+                    db,
+                    env,
+                    [*source, *element, *intersection],
+                );
+                format!(
+                    "type `{}` is not {} element `{}` of intersection `{}`",
+                    source.display_with(db, env, settings.clone()),
+                    relation.description(),
+                    element.display_with(db, env, settings.clone()),
+                    intersection.display_with(db, env, settings),
+                )
+            }
             Self::NoIntersectionElementAssignableToTarget {
                 intersection,
                 target,
-            } => format!(
-                "no element of intersection `{}` is {} `{}`",
-                intersection.display(db, env),
-                relation.description(),
-                target.display(db, env),
-            ),
+            } => {
+                let settings = DisplaySettings::from_possibly_ambiguous_types(
+                    db,
+                    env,
+                    [*intersection, *target],
+                );
+                format!(
+                    "no element of intersection `{}` is {} `{}`",
+                    intersection.display_with(db, env, settings.clone()),
+                    relation.description(),
+                    target.display_with(db, env, settings),
+                )
+            }
             Self::TypedDictFieldMissing { field_name, source } => {
+                let settings = DisplaySettings::from_possibly_ambiguous_types(
+                    db,
+                    env,
+                    [Type::TypedDict(*source)],
+                );
                 format!(
                     "required field \"{field_name}\" is not present in source {source}",
-                    source = typed_dict_name(source)
+                    source = typed_dict_name(source, &settings)
                 )
             }
             Self::TypedDictFieldNotRequiredInSource {
@@ -253,10 +278,15 @@ impl<'db> ErrorContext<'db> {
                 source,
                 target,
             } => {
+                let settings = DisplaySettings::from_possibly_ambiguous_types(
+                    db,
+                    env,
+                    [Type::TypedDict(*source), Type::TypedDict(*target)],
+                );
                 format!(
                     "field \"{field_name}\" is required in {target} but not required in {source}",
-                    source = typed_dict_name(source),
-                    target = typed_dict_name(target)
+                    source = typed_dict_name(source, &settings),
+                    target = typed_dict_name(target, &settings)
                 )
             }
             Self::TypedDictFieldNotRequiredAndMutableInTarget {
@@ -264,12 +294,17 @@ impl<'db> ErrorContext<'db> {
                 source,
                 target,
             } => {
+                let settings = DisplaySettings::from_possibly_ambiguous_types(
+                    db,
+                    env,
+                    [Type::TypedDict(*source), Type::TypedDict(*target)],
+                );
                 help_messages.insert(HelpMessages::RequiredFieldCouldBeRemoved);
                 format!(
                     "field \"{field_name}\" is required in {source} \
                     but not required and mutable in {target}",
-                    source = typed_dict_name(source),
-                    target = typed_dict_name(target)
+                    source = typed_dict_name(source, &settings),
+                    target = typed_dict_name(target, &settings)
                 )
             }
             Self::TypedDictFieldReadOnlyInSource {
@@ -277,10 +312,15 @@ impl<'db> ErrorContext<'db> {
                 source,
                 target,
             } => {
+                let settings = DisplaySettings::from_possibly_ambiguous_types(
+                    db,
+                    env,
+                    [Type::TypedDict(*source), Type::TypedDict(*target)],
+                );
                 format!(
                     "field \"{field_name}\" is read-only in {source} but mutable in {target}",
-                    source = typed_dict_name(source),
-                    target = typed_dict_name(target)
+                    source = typed_dict_name(source, &settings),
+                    target = typed_dict_name(target, &settings)
                 )
             }
             Self::TypedDictFieldIncompatible {
@@ -289,26 +329,48 @@ impl<'db> ErrorContext<'db> {
                 target,
                 source_field,
                 target_field,
-            } => format!(
-                "field \"{field_name}\" on {source} has type `{source_field}` \
-                which is not {relation} type `{target_field}` expected by {target}",
-                source = typed_dict_name(source),
-                target = typed_dict_name(target),
-                relation = relation.description(),
-                source_field = source_field.display(db, env),
-                target_field = target_field.display(db, env),
-            ),
+            } => {
+                let settings = DisplaySettings::from_possibly_ambiguous_types(
+                    db,
+                    env,
+                    [
+                        Type::TypedDict(*source),
+                        Type::TypedDict(*target),
+                        *source_field,
+                        *target_field,
+                    ],
+                );
+                format!(
+                    "field \"{field_name}\" on {source} has type `{source_field}` \
+                    which is not {relation} type `{target_field}` expected by {target}",
+                    source = typed_dict_name(source, &settings),
+                    target = typed_dict_name(target, &settings),
+                    relation = relation.description(),
+                    source_field = source_field.display_with(db, env, settings.clone()),
+                    target_field = target_field.display_with(db, env, settings),
+                )
+            }
             Self::TypedDictNotAssignableToDict(typed_dict) => {
+                let settings = DisplaySettings::from_possibly_ambiguous_types(
+                    db,
+                    env,
+                    [Type::TypedDict(*typed_dict)],
+                );
                 help_messages.insert(HelpMessages::TypedDictNotAssignableToDict(relation));
                 help_messages.insert(HelpMessages::ConsiderUsingMappingInsteadOfDict);
 
                 format!(
                     "{source} is not {relation} `dict`",
-                    source = typed_dict_name(typed_dict),
+                    source = typed_dict_name(typed_dict, &settings),
                     relation = relation.description()
                 )
             }
             Self::OpenTypedDictNotAssignableToMapping { source, target } => {
+                let settings = DisplaySettings::from_possibly_ambiguous_types(
+                    db,
+                    env,
+                    [Type::TypedDict(*source), *target],
+                );
                 let name = source.defining_class().map(|class| class.name(db));
                 help_messages.insert(HelpMessages::OpenTypedDictNotAssignableToMapping {
                     typed_dict_name: name.cloned(),
@@ -320,35 +382,45 @@ impl<'db> ErrorContext<'db> {
 
                 format!(
                     "{source} is not {relation} `{target}`",
-                    source = typed_dict_name(source),
+                    source = typed_dict_name(source, &settings),
                     relation = relation.description(),
-                    target = target.display(db, env)
+                    target = target.display_with(db, env, settings)
                 )
             }
-            Self::IncompatibleReturnTypes { source, target } => format!(
-                "incompatible return types: `{source}` is not {relation} `{target}`",
-                source = source.display(db, env),
-                relation = relation.description(),
-                target = target.display(db, env),
-            ),
+            Self::IncompatibleReturnTypes { source, target } => {
+                let settings =
+                    DisplaySettings::from_possibly_ambiguous_types(db, env, [*source, *target]);
+                format!(
+                    "incompatible return types: `{source}` is not {relation} `{target}`",
+                    source = source.display_with(db, env, settings.clone()),
+                    relation = relation.description(),
+                    target = target.display_with(db, env, settings),
+                )
+            }
             Self::IncompatibleParameterTypes {
                 source,
                 target,
                 parameter,
             } => {
+                let settings =
+                    DisplaySettings::from_possibly_ambiguous_types(db, env, [*source, *target]);
                 // reversed order due to contravariance of parameter types
                 format!(
                     "{parameter} has an incompatible type: `{target}` is not {relation} `{source}`",
-                    source = source.display(db, env),
+                    source = source.display_with(db, env, settings.clone()),
                     relation = relation.description(),
-                    target = target.display(db, env),
+                    target = target.display_with(db, env, settings),
                 )
             }
-            Self::InferredCallableType { source, callable } => format!(
-                "type `{}` has inferred callable type `{}`",
-                source.display(db, env),
-                callable.display(db, env),
-            ),
+            Self::InferredCallableType { source, callable } => {
+                let settings =
+                    DisplaySettings::from_possibly_ambiguous_types(db, env, [*source, *callable]);
+                format!(
+                    "type `{}` has inferred callable type `{}`",
+                    source.display_with(db, env, settings.clone()),
+                    callable.display_with(db, env, settings),
+                )
+            }
             Self::ExtraRequiredParameter { parameter } => match parameter {
                 ParameterDescription::Named(name) => {
                     help_messages.insert(HelpMessages::ConsiderAddingADefaultValue {
@@ -425,27 +497,31 @@ impl<'db> ErrorContext<'db> {
                     (3, _) => "the third tuple element".to_string(),
                     (n, c) => format!("tuple element {n} of {c}"),
                 };
+                let settings =
+                    DisplaySettings::from_possibly_ambiguous_types(db, env, [*source, *target]);
                 format!(
                     "{which} is not compatible: `{source}` is not {relation} `{target}`",
-                    source = source.display(db, env),
+                    source = source.display_with(db, env, settings.clone()),
                     relation = relation.description(),
-                    target = target.display(db, env)
+                    target = target.display_with(db, env, settings)
                 )
             }
             Self::TypeNotCompatibleWithProtocol { ty, protocol } => {
+                let settings =
+                    DisplaySettings::from_possibly_ambiguous_types(db, env, [*ty, *protocol]);
                 if let Type::ProtocolInstance(_) = ty {
                     format!(
                         "protocol `{}` is not {} protocol `{}`",
-                        ty.display(db, env),
+                        ty.display_with(db, env, settings.clone()),
                         relation.description(),
-                        protocol.display(db, env),
+                        protocol.display_with(db, env, settings),
                     )
                 } else {
                     format!(
                         "type `{}` is not {} protocol `{}`",
-                        ty.display(db, env),
+                        ty.display_with(db, env, settings.clone()),
                         relation.description(),
-                        protocol.display(db, env),
+                        protocol.display_with(db, env, settings),
                     )
                 }
             }
@@ -465,12 +541,16 @@ impl<'db> ErrorContext<'db> {
             Self::ProtocolMemberIncompatible { member_name } => {
                 format!("protocol member `{member_name}` is incompatible")
             }
-            Self::ProtocolMemberReadTypeIncompatible { source, target } => format!(
-                "read type `{source}` is not {relation} `{target}`",
-                source = source.display(db, env),
-                relation = relation.description(),
-                target = target.display(db, env),
-            ),
+            Self::ProtocolMemberReadTypeIncompatible { source, target } => {
+                let settings =
+                    DisplaySettings::from_possibly_ambiguous_types(db, env, [*source, *target]);
+                format!(
+                    "read type `{source}` is not {relation} `{target}`",
+                    source = source.display_with(db, env, settings.clone()),
+                    relation = relation.description(),
+                    target = target.display_with(db, env, settings),
+                )
+            }
             Self::ProtocolMemberNotWritable => "the member is not writable".to_string(),
             Self::ProtocolMemberWriteTypeIncompatible { target } => format!(
                 "the member does not accept writes of type `{}`",

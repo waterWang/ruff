@@ -831,6 +831,14 @@ impl<'db> ClassLiteral<'db> {
             settings,
         }
     }
+
+    pub(crate) fn display_name_with(
+        self,
+        db: &'db dyn Db,
+        settings: DisplaySettings<'db>,
+    ) -> impl Display + 'db {
+        self.display_with(db, settings)
+    }
 }
 
 struct ClassDisplay<'db> {
@@ -1893,7 +1901,11 @@ impl<'db> GenericAlias<'db> {
         db: &'db dyn Db,
         env: &'env ProgramEnvironment<'db>,
     ) -> DisplayGenericAlias<'env, 'db> {
-        self.display_with(db, env, DisplaySettings::default())
+        self.display_with(
+            db,
+            env,
+            DisplaySettings::from_possibly_ambiguous_types(db, env, [Type::GenericAlias(self)]),
+        )
     }
 
     pub(crate) fn display_with<'env>(
